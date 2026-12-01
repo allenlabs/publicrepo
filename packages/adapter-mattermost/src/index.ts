@@ -65,7 +65,7 @@ export class MattermostBackend implements ChatBackend {
       throw new ChatError("invalid_arguments", "Mattermost URL must use HTTPS");
     }
     this.baseUrl = url.origin + url.pathname.replace(/\/+$/, "");
-    this.fetcher = options.fetcher ?? fetch;
+    this.fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
   }
 
   private async call<T>(path: string, payload?: Record<string, unknown>): Promise<T> {

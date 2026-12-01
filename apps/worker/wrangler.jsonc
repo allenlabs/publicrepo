@@ -3,7 +3,12 @@
   "name": "allenlabs-chat-platform",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  "observability": { "enabled": true },
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  // Incoming webhook paths contain credentials. Keep automatic request logs off.
+  "observability": { "enabled": false },
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "00000000000000000000000000000000" }],
+  "durable_objects": { "bindings": [{ "name": "EVENTS", "class_name": "EventBroker" }] },
+  "migrations": [{ "tag": "event-broker-v1", "new_sqlite_classes": ["EventBroker"] }],
   "vars": { "CHAT_BACKEND": "d1", "CHAT_ACTOR_ID": "U_GATEWAY" },
   "d1_databases": [{
     "binding": "DB",

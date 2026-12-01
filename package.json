@@ -7,10 +7,14 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:integration": "node scripts/native-integration.mjs && node scripts/agent-integration.mjs && node scripts/d1-agent-integration.mjs",
     "build": "pnpm --filter @allenlabs/chat-worker build",
     "check": "pnpm typecheck && pnpm test && pnpm build"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "5.20261109.1",
+    "@types/node": "^24.19.4",
+    "miniflare": "5.20261109.0-beta",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4",
     "wrangler": "^4.45.0"

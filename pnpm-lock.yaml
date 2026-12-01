@@ -8,15 +8,24 @@ importers:
 
   .:
     devDependencies:
+      '@cloudflare/workers-types':
+        specifier: 5.20261109.1
+        version: 5.20261109.1
+      '@types/node':
+        specifier: ^24.19.4
+        version: 24.19.4
+      miniflare:
+        specifier: 5.20261109.0-beta
+        version: 5.20261109.0-beta(@types/node@24.19.4)
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
       vitest:
         specifier: ^3.2.4
-        version: 3.2.7
+        version: 3.2.7(@types/node@24.19.4)
       wrangler:
         specifier: ^4.45.0
-        version: 4.159.0
+        version: 4.159.0(@cloudflare/workers-types@5.20261109.1)(@types/node@24.19.4)
 
   apps/worker:
     dependencies:
@@ -32,15 +41,27 @@ importers:
       '@allenlabs/adapter-slack':
         specifier: workspace:*
         version: link:../../packages/adapter-slack
+      '@allenlabs/api-mcp':
+        specifier: workspace:*
+        version: link:../../packages/api-mcp
       '@allenlabs/api-slack':
         specifier: workspace:*
         version: link:../../packages/api-slack
+      '@allenlabs/api-webhooks':
+        specifier: workspace:*
+        version: link:../../packages/api-webhooks
       '@allenlabs/chat-contracts':
         specifier: workspace:*
         version: link:../../packages/chat-contracts
       '@allenlabs/chat-core':
         specifier: workspace:*
         version: link:../../packages/chat-core
+      '@allenlabs/mcp-events':
+        specifier: workspace:*
+        version: link:../../packages/mcp-events
+      '@cloudflare/workers-oauth-provider':
+        specifier: 1.2.1
+        version: 1.2.1
 
   packages/adapter-d1:
     dependencies:
@@ -66,6 +87,15 @@ importers:
         specifier: workspace:*
         version: link:../chat-contracts
 
+  packages/api-mcp:
+    dependencies:
+      '@allenlabs/chat-contracts':
+        specifier: workspace:*
+        version: link:../chat-contracts
+      '@allenlabs/chat-core':
+        specifier: workspace:*
+        version: link:../chat-core
+
   packages/api-slack:
     dependencies:
       '@allenlabs/chat-contracts':
@@ -75,6 +105,18 @@ importers:
         specifier: workspace:*
         version: link:../chat-core
 
+  packages/api-webhooks:
+    dependencies:
+      '@allenlabs/adapter-ember':
+        specifier: workspace:*
+        version: link:../adapter-ember
+      '@allenlabs/chat-contracts':
+        specifier: workspace:*
+        version: link:../chat-contracts
+      '@allenlabs/mcp-events':
+        specifier: workspace:*
+        version: link:../mcp-events
+
   packages/chat-contracts: {}
 
   packages/chat-core:
@@ -82,6 +124,8 @@ importers:
       '@allenlabs/chat-contracts':
         specifier: workspace:*
         version: link:../chat-contracts
+
+  packages/mcp-events: {}
 
 packages:
 
@@ -127,6 +171,12 @@ packages:
     engines: {node: '>=16'}
     cpu: [x64]
     os: [win32]
+
+  '@cloudflare/workers-oauth-provider@1.2.1':
+    resolution: {integrity: sha512-5bw7JJI9Nd4ArHfNnvTF8H2OpSbA2GbqTmX80ly47h7dR+atgjFsn9Wfz+biKlAKClTEUYE0KAr791RkED41VA==}
+
+  '@cloudflare/workers-types@5.20261109.1':
+    resolution: {integrity: sha512-TH937ZS17uWVSrIGFjBTA7L8NSpJzQIv5VKBcLBMg+TGs38ON+VBNVUghUWoHDvNmS3YWMwktd1MSWES/C0QnQ==}
 
   '@cspotcode/source-map-support@0.8.1':
     resolution: {integrity: sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw==}
@@ -602,6 +652,9 @@ packages:
   '@types/estree@1.0.10':
     resolution: {integrity: sha512-lTyOMnOcmRBzdCv6/4zUZCrEhV0xrqQiUZBZtVcbmLHBXKLnN8q89v/wKRF/Q0HbwVsqbIG3o5HDoFl9sduM+g==}
 
+  '@types/node@24.19.4':
+    resolution: {integrity: sha512-s04odlR3ksJrLu7QLi+pddkWLD0RmSbcP9KuWn2/ozQKAp/YgwBC/6x9kJj8yAzZnGPfxePm7zm7nysVPCRagw==}
+
   '@vitest/expect@3.2.7':
     resolution: {integrity: sha512-E8eBXaKibuvH2pSZErOjdVb5vF4PbKYcrnluBTYxEk1l/VhhwZg1kZQsdtjq+CsF5CFydf2Rdkz7jDHKSisi3w==}
 
@@ -823,6 +876,9 @@ packages:
     engines: {node: '>=14.17'}
     hasBin: true
 
+  undici-types@7.24.6:
+    resolution: {integrity: sha512-WRNW+sJgj5OBN4/0JpHFqtqzhpbnV0GuB+OozA9gCL7a993SmU+1JBZCzLNxYsbMfIeDL+lTsphD5jN5N+n0zg==}
+
   undici@7.30.1:
     resolution: {integrity: sha512-03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==}
     engines: {node: '>=20.18.1'}
@@ -965,6 +1021,10 @@ snapshots:
 
   '@cloudflare/workerd-windows-64@1.20261109.1':
     optional: true
+
+  '@cloudflare/workers-oauth-provider@1.2.1': {}
+
+  '@cloudflare/workers-types@5.20261109.1': {}
 
   '@cspotcode/source-map-support@0.8.1':
     dependencies:
@@ -1271,6 +1331,10 @@ snapshots:
 
   '@types/estree@1.0.10': {}
 
+  '@types/node@24.19.4':
+    dependencies:
+      undici-types: 7.24.6
+
   '@vitest/expect@3.2.7':
     dependencies:
       '@types/chai': 5.2.3
@@ -1279,13 +1343,13 @@ snapshots:
       chai: 5.3.3
       tinyrainbow: 2.0.0
 
-  '@vitest/mocker@3.2.7(vite@7.3.8)':
+  '@vitest/mocker@3.2.7(vite@7.3.8(@types/node@24.19.4))':
     dependencies:
       '@vitest/spy': 3.2.7
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
-      vite: 7.3.8
+      vite: 7.3.8(@types/node@24.19.4)
 
   '@vitest/pretty-format@3.2.7':
     dependencies:
@@ -1395,10 +1459,10 @@ snapshots:
     dependencies:
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  miniflare@5.20261109.0-beta:
+  miniflare@5.20261109.0-beta(@types/node@24.19.4):
     dependencies:
       '@cspotcode/source-map-support': 0.8.1
-      sharp: 0.35.5
+      sharp: 0.35.5(@types/node@24.19.4)
       undici: 7.30.1
       workerd: 1.20261109.1
       ws: 8.21.0
@@ -1462,7 +1526,7 @@ snapshots:
 
   semver@7.8.6: {}
 
-  sharp@0.35.5:
+  sharp@0.35.5(@types/node@24.19.4):
     dependencies:
       '@img/colour': 1.1.0
       detect-libc: 2.1.2
@@ -1493,6 +1557,7 @@ snapshots:
       '@img/sharp-win32-arm64': 0.35.5
       '@img/sharp-win32-ia32': 0.35.5
       '@img/sharp-win32-x64': 0.35.5
+      '@types/node': 24.19.4
 
   siginfo@2.0.0: {}
 
@@ -1528,19 +1593,21 @@ snapshots:
 
   typescript@5.9.3: {}
 
+  undici-types@7.24.6: {}
+
   undici@7.30.1: {}
 
   unenv@2.0.0-rc.24:
     dependencies:
       pathe: 2.0.3
 
-  vite-node@3.2.4:
+  vite-node@3.2.4(@types/node@24.19.4):
     dependencies:
       cac: 6.7.14
       debug: 4.4.3
       es-module-lexer: 1.7.0
       pathe: 2.0.3
-      vite: 7.3.8
+      vite: 7.3.8(@types/node@24.19.4)
     transitivePeerDependencies:
       - '@types/node'
       - jiti
@@ -1555,7 +1622,7 @@ snapshots:
       - tsx
       - yaml
 
-  vite@7.3.8:
+  vite@7.3.8(@types/node@24.19.4):
     dependencies:
       esbuild: 0.28.2
       fdir: 6.5.0(picomatch@4.0.7)
@@ -1564,13 +1631,14 @@ snapshots:
       rollup: 4.68.2
       tinyglobby: 0.2.17
     optionalDependencies:
+      '@types/node': 24.19.4
       fsevents: 2.3.3
 
-  vitest@3.2.7:
+  vitest@3.2.7(@types/node@24.19.4):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/expect': 3.2.7
-      '@vitest/mocker': 3.2.7(vite@7.3.8)
+      '@vitest/mocker': 3.2.7(vite@7.3.8(@types/node@24.19.4))
       '@vitest/pretty-format': 3.2.7
       '@vitest/runner': 3.2.7
       '@vitest/snapshot': 3.2.7
@@ -1588,9 +1656,11 @@ snapshots:
       tinyglobby: 0.2.17
       tinypool: 1.1.1
       tinyrainbow: 2.0.0
-      vite: 7.3.8
-      vite-node: 3.2.4
+      vite: 7.3.8(@types/node@24.19.4)
+      vite-node: 3.2.4(@types/node@24.19.4)
       why-is-node-running: 2.3.0
+    optionalDependencies:
+      '@types/node': 24.19.4
     transitivePeerDependencies:
       - jiti
       - less
@@ -1618,18 +1688,19 @@ snapshots:
       '@cloudflare/workerd-linux-arm64': 1.20261109.1
       '@cloudflare/workerd-windows-64': 1.20261109.1
 
-  wrangler@4.159.0:
+  wrangler@4.159.0(@cloudflare/workers-types@5.20261109.1)(@types/node@24.19.4):
     dependencies:
       '@cloudflare/kv-asset-handler': 0.5.0
       '@cloudflare/unenv-preset': 2.16.2(unenv@2.0.0-rc.24)(workerd@1.20261109.1)
       '@cspotcode/source-map-support': 0.8.1
       blake3-wasm: 2.1.5
       esbuild: 0.28.2
-      miniflare: 5.20261109.0-beta
+      miniflare: 5.20261109.0-beta(@types/node@24.19.4)
       path-to-regexp: 6.3.0
       unenv: 2.0.0-rc.24
       workerd: 1.20261109.1
     optionalDependencies:
+      '@cloudflare/workers-types': 5.20261109.1
       fsevents: 2.3.3
     transitivePeerDependencies:
       - '@types/node'
