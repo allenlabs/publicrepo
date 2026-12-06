@@ -60,6 +60,18 @@ export class EventBroker extends Broker {
     if (url.pathname === '/test/exhaust') { this.sql.exec('UPDATE jobs SET attempts = 6'); return Response.json({ok:true}); }
     if (url.pathname === '/test/expire') { this.sql.exec('UPDATE subscriptions SET expires = ?', Date.now()-1); await this.alarm(); return Response.json({ok:true}); }
     if (url.pathname === '/test/retry') { this.sql.exec('UPDATE jobs SET next_attempt = ?', Date.now()); await super.alarm(); return Response.json({ok:true}); }
+    if (url.pathname === '/test/fill-jobs') {
+      const { count } = await request.json();
+      const sub = this.sql.exec('SELECT id FROM subscriptions LIMIT 1').toArray()[0]?.id ?? 'sub-filler';
+      for (let i = 0; i < count; i++) {
+        this.sql.exec('INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, 0, ?, NULL)', 'filler-' + i, sub, '{}', Date.now() + 3600000);
+      }
+      return Response.json({ok:true});
+    }
+    if (url.pathname === '/test/clear-fillers') {
+      this.sql.exec("DELETE FROM jobs WHERE id LIKE 'filler-%'");
+      return Response.json({ok:true});
+    }
     return super.fetch(request);
   }
 }`);
@@ -117,13 +129,8 @@ const rpc = async (token, method, params = {}) => {
   }
   return { status: response.status, data };
 };
-async function authenticate() {
-  const redirect = 'https://chatgpt.com/oauth/callback';
-  let response = await send('/oauth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client_name: 'ChatGPT <test>', redirect_uris: [redirect], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none' }) });
-  assert.equal(response.status, 201, await response.clone().text());
-  const client = await response.json();
-  const verifier = randomBytes(32).toString('base64url');
-  response = await send('/authorize?' + new URLSearchParams({ client_id: client.client_id, redirect_uri: redirect, response_type: 'code', scope: 'chat:access', state: 'test-state', code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', resource: origin + '/mcp' }));
+async function beginConsentPage(clientId, redirect, verifier) {
+  const response = await send('/authorize?' + new URLSearchParams({ client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: 'chat:access', state: 'test-state', code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', resource: origin + '/mcp' }));
   assert.equal(response.status, 200, await response.clone().text());
   assert.equal(response.headers.get('x-frame-options'), 'DENY');
   const html = await response.text();
@@ -131,13 +138,24 @@ async function authenticate() {
   const handle = html.match(/name="handle" value="([^"]+)"/)[1];
   const cookie = response.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
   const approve = (key, browserCookie = cookie) => send('/authorize', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: browserCookie, Origin: origin }, body: new URLSearchParams({ handle, owner_key: key, decision: 'approve' }) });
-  assert.equal((await approve('incorrect')).status, 401);
-  assert.equal((await approve(ownerKey, '')).status, 400);
-  response = await approve(ownerKey);
+  return { handle, cookie, approve };
+}
+async function authenticate() {
+  const redirect = 'https://chatgpt.com/oauth/callback';
+  let response = await send('/oauth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client_name: 'ChatGPT <test>', redirect_uris: [redirect], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none' }) });
+  assert.equal(response.status, 201, await response.clone().text());
+  const client = await response.json();
+  const verifier = randomBytes(32).toString('base64url');
+  const first = await beginConsentPage(client.client_id, redirect, verifier);
+  assert.equal((await first.approve(ownerKey, '')).status, 400);
+  assert.equal((await first.approve('incorrect')).status, 401);
+  assert.equal((await first.approve(ownerKey)).status, 400, 'failed owner key consumes the consent handle');
+  const second = await beginConsentPage(client.client_id, redirect, verifier);
+  response = await second.approve(ownerKey);
   assert.equal(response.status, 302, await response.clone().text());
   const url = new URL(response.headers.get('location'));
   assert.equal(url.searchParams.get('state'), 'test-state');
-  assert.equal((await approve(ownerKey)).status, 400);
+  assert.equal((await second.approve(ownerKey)).status, 400);
   response = await send('/oauth/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'authorization_code', code: url.searchParams.get('code'), client_id: client.client_id, redirect_uri: redirect, code_verifier: verifier, resource: origin + '/mcp' }) });
   assert.equal(response.status, 200, await response.clone().text());
   return { ...await response.json(), client_id: client.client_id };
@@ -254,17 +272,59 @@ try {
   assert.equal(deliveries.length, stopped, 'old source never reaches callback');
   await control({ MCP_SOURCE_ID: 'ember-fixture-v1' });
 
-  // A transient grant-store outage keeps both subscription and durable job.
+  // A transient grant-store outage defers delivery without consuming the six send attempts.
   await rpc(token, 'events/subscribe', params);
   await ingest(emberPayload('grant-store-recovery'));
   await control({ grantFailure: true });
-  await retry();
-  assert.equal((await status()).pending_deliveries, 1);
+  for (let i = 0; i < 8; i++) await retry();
+  assert.equal((await status()).pending_deliveries, 1, 'repeated grant-store outages do not exhaust send attempts');
   assert.equal((await status()).subscriptions, 1);
   assert.equal(deliveries.length, stopped);
   await control({ grantFailure: false });
   await retry();
   assert.equal(deliveries.length, stopped + 1);
+
+  // REST POST /v1/conversations/:id/messages supports Idempotency-Key on Ember and emits events atomically.
+  const beforeRestPosts = posted.length;
+  const beforeRestDeliveries = deliveries.length;
+  const restPost = () => send('/v1/conversations/room-1/messages', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer test-legacy-service-token', 'Content-Type': 'application/json', 'Idempotency-Key': 'rest-ember-1' },
+    body: JSON.stringify({ text: 'REST via broker', threadId: 'root-1' }),
+  });
+  const rest1 = await restPost();
+  assert.equal(rest1.status, 201, await rest1.clone().text());
+  const restMsg1 = await rest1.json();
+  const rest2 = await restPost();
+  assert.equal(rest2.status, 201);
+  assert.equal((await rest2.json()).id, restMsg1.id, 'REST Idempotency-Key deduplicates Ember writes');
+  assert.equal(posted.length, beforeRestPosts + 1);
+  await retry();
+  assert.equal(deliveries.length, beforeRestDeliveries + 1, 'REST write emits a matching MCP event');
+  assert.match(deliveries.at(-1).data.eventId, /^rest_[a-f0-9]{64}$/);
+  assert.equal(deliveries.at(-1).data.data.text, 'REST via broker');
+
+  // /hooks/slack/ fails fast before posting upstream when the event backlog is full.
+  await broker.fetch('https://internal/test/fill-jobs', { method: 'POST', body: JSON.stringify({ count: 2000 }) });
+  const beforeFullBacklog = posted.length;
+  const fullResp = await send('/hooks/slack/' + slackKey, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Should not post when full' }),
+  });
+  assert.equal(fullResp.status, 503);
+  assert.equal(posted.length, beforeFullBacklog, 'full event backlog refuses /hooks/slack/ before upstream post');
+  await broker.fetch('https://internal/test/clear-fillers');
+
+  // Each alarm drains a bounded batch (5) and reschedules remaining due jobs automatically.
+  const beforeBatch = deliveries.length;
+  for (let i = 0; i < 7; i++) await ingest(emberPayload('batch-' + i));
+  assert.equal((await status()).pending_deliveries, 7);
+  await retry();
+  assert.equal(deliveries.length, beforeBatch + 5, 'single alarm caps work at batch size 5');
+  assert.equal((await status()).pending_deliveries, 2);
+  await control({ paused: false });
+  await waitFor(() => deliveries.length === beforeBatch + 7, 'remaining due jobs drain via rescheduled alarm');
+  await control({ paused: true });
 
   // A process loss after attempt six cannot result in a seventh network send.
   await ingest(emberPayload('exhausted-before-recovery'));
@@ -325,7 +385,18 @@ try {
   assert.equal((await status()).pending_deliveries, 0);
   assert.equal(deliveries.length, beforeReconnected + 1);
   assert.equal((await rpc(token, 'tools/list')).status, 401);
-  console.log('PASS: Workers OAuth, Ember ingest/replies, signed events, retries, rotation, deduplication, unsubscribe races, expiry, configuration/grant revocation, grant-store recovery and durable restart');
+
+  // Repeated invalid OWNER_LOGIN_KEY submissions across fresh consent handles hit the DO rate limit (429).
+  const verifier = randomBytes(32).toString('base64url');
+  for (let i = 0; i < 10; i++) {
+    const attempt = await beginConsentPage(auth.client_id, 'https://chatgpt.com/oauth/callback', verifier);
+    assert.equal((await attempt.approve('wrong-key-' + i)).status, 401);
+  }
+  const locked = await beginConsentPage(auth.client_id, 'https://chatgpt.com/oauth/callback', verifier);
+  const lockedRes = await locked.approve(ownerKey);
+  assert.equal(lockedRes.status, 429, '11th attempt is rate-limited even with the valid owner key');
+  assert.ok(Number(lockedRes.headers.get('retry-after')) >= 1);
+  console.log('PASS: Workers OAuth, rate-limited consent, Ember ingest/replies, atomic REST/Slack broker sends, bounded alarm batches, signed events, retries, rotation, deduplication, unsubscribe races, expiry, configuration/grant revocation, grant-store recovery and durable restart');
 } finally {
   await mf.dispose();
   await rm(directory, { recursive: true, force: true });

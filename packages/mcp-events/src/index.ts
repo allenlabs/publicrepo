@@ -308,15 +308,18 @@ export async function verifyCallback(params: SubscribeParams, subscription: stri
   }
 }
 
-/** attempt is zero-based: retry failures 0–4; failure 5 exhausts six sends. */
+const RETRY_DELAYS_MS = [1_000, 5_000, 30_000, 120_000, 300_000] as const;
+const MAX_RETRY_AFTER_MS = 300_000;
+
+/** attempt is zero-based: retry failures 0–4 across ~7.6 minutes; failure 5 exhausts six sends. */
 export function retryDelay(status: number | undefined, attempt: number, retryAfter?: string | null, now = Date.now()): number | null {
-  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= 5) return null;
+  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= RETRY_DELAYS_MS.length) return null;
   if (status !== undefined && status !== 408 && status !== 425 && status !== 429 && !(status >= 500 && status < 600)) return null;
-  const exponential = 1000 * 2 ** attempt;
+  const backoff = RETRY_DELAYS_MS[attempt]!;
   let hint = 0;
   if (retryAfter) {
     const delay = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - now;
-    if (delay > 0) hint = Math.min(delay, 60_000);
+    if (delay > 0) hint = Math.min(delay, MAX_RETRY_AFTER_MS);
   }
-  return Math.max(exponential, hint);
+  return Math.max(backoff, hint);
 }

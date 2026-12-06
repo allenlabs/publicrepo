@@ -1,22 +1,15 @@
-import { ChatError, type ChatErrorCode, type ChatMessage, type PostMessageInput } from "@allenlabs/chat-contracts";
+import { ChatError, type ChatErrorCode, type PostMessageInput } from "@allenlabs/chat-contracts";
 import { handleMcpRequest } from "@allenlabs/api-mcp";
 import { parseEmberWebhook, parseSlackWebhook } from "@allenlabs/api-webhooks";
-import { CHAT_EVENT_NAME, EventError, type ChatEvent } from "@allenlabs/mcp-events";
+import { EventError } from "@allenlabs/mcp-events";
 import native, { allowed } from "./native";
-import { assertConversation, configuredAuthors, configuredRooms, eventBroker, oauthEnv, serviceFor, sourceIdentity, type Env } from "./config";
+import { assertConversation, configuredAuthors, configuredRooms, eventBroker, ingressEventId, oauthEnv, serviceFor, type Env } from "./config";
 import { authenticateMcp, createOAuthProvider, handleConsent, type McpPrincipal, type OAuthEnv } from "./oauth";
 import { boundedRequest, equalSecret, readJson } from "./http";
 
 export { EventBroker } from "./events";
 export type { Env } from "./config";
 type ConfiguredEnv = Env & OAuthEnv;
-
-async function ingressEventId(env: Env, kind: string, conversationId: string, messageId: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([
-    kind, sourceIdentity(env), conversationId, messageId,
-  ])));
-  return kind + "_" + [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
-}
 
 async function brokerRequest(env: Env, path: string, value: unknown): Promise<any> {
   const res = await eventBroker(env).fetch("https://broker.internal" + path, {
@@ -76,22 +69,14 @@ async function webhook(request: Request, env: Env): Promise<Response> {
   const payload = parseSlackWebhook(await readJson(request));
   const input: PostMessageInput = { conversationId: env.SLACK_WEBHOOK_CONVERSATION, text: payload.text,
     ...(payload.threadId ? { threadId: payload.threadId } : {}) };
-  let message: ChatMessage;
   if (env.MCP_ENABLED === "true") {
     oauthEnv(env);
     input.idempotencyKey = request.headers.get("idempotency-key") ?? crypto.randomUUID();
     const principal: McpPrincipal = { owner: env.OAUTH_OWNER_ID!, grantId: "service-webhook" };
-    message = await brokerRequest(env, "/send", { input, principal, serviceCall: true });
-    const event: ChatEvent = {
-      eventId: await ingressEventId(env, "incoming", message.conversationId, message.id),
-      name: CHAT_EVENT_NAME, timestamp: message.createdAt, cursor: null,
-      data: { provider: env.CHAT_BACKEND ?? "d1", conversation_id: message.conversationId, message_id: message.id,
-        author_id: message.authorId, text: message.text, ...(message.threadId ? { thread_id: message.threadId } : {}) },
-    };
-    await brokerRequest(env, "/ingest", event);
+    await brokerRequest(env, "/send", { input, principal, serviceCall: true, namespace: "webhook", emitEventKind: "incoming" });
   } else {
     const service = serviceFor(env);
-    message = await service.send({ id: env.CHAT_ACTOR_ID ?? "U_GATEWAY" }, input);
+    await service.send({ id: env.CHAT_ACTOR_ID ?? "U_GATEWAY" }, input);
   }
   return new Response("ok", { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
 }
@@ -99,13 +84,47 @@ async function webhook(request: Request, env: Env): Promise<Response> {
 const defaultHandler = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path === "/authorize") return handleConsent(request, oauthEnv(env));
+    if (path === "/authorize") {
+      return handleConsent(request, { ...oauthEnv(env), checkAuthLimit: valid => brokerRequest(env, "/auth-limit", { valid }) });
+    }
     if (path === "/health" && request.method === "GET") return Response.json({ status: "ok", backend: env.CHAT_BACKEND ?? "d1", mcp_enabled: env.MCP_ENABLED === "true" });
     if (path.startsWith("/hooks/")) return webhook(request, env);
     if (path === "/v1/integration/status") {
       if (!await allowed(request, env.CHAT_API_TOKEN)) return new Response(null, { status: 401 });
       oauthEnv(env);
       return Response.json(await brokerRequest(env, "/status", {}), { headers: { "Cache-Control": "no-store" } });
+    }
+    const restMessages = /^\/v1\/conversations\/([^/]+)\/messages$/.exec(path);
+    if (restMessages && request.method === "POST" && env.MCP_ENABLED === "true") {
+      if (!await allowed(request, env.CHAT_API_TOKEN)) {
+        return Response.json({ error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store" } });
+      }
+      oauthEnv(env);
+      let conversationId: string;
+      try { conversationId = decodeURIComponent(restMessages[1]!); } catch {
+        throw new ChatError("invalid_arguments", "Invalid conversation ID");
+      }
+      const body = await readJson(request);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new ChatError("invalid_arguments", "JSON object expected");
+      }
+      const value = body as Record<string, unknown>;
+      if (value.threadId !== undefined && typeof value.threadId !== "string") {
+        throw new ChatError("invalid_arguments", "Invalid threadId");
+      }
+      const headerKey = request.headers.get("Idempotency-Key");
+      const input: PostMessageInput = {
+        conversationId,
+        text: value.text as string,
+        ...(typeof value.threadId === "string" ? { threadId: value.threadId } : {}),
+        idempotencyKey: headerKey && headerKey.length > 0 ? headerKey : crypto.randomUUID(),
+      };
+      const principal: McpPrincipal = { owner: env.OAUTH_OWNER_ID!, grantId: "service-rest" };
+      const message = await brokerRequest(env, "/send", {
+        input, principal, serviceCall: true, namespace: "rest",
+        actorId: env.CHAT_ACTOR_ID ?? "U_GATEWAY", emitEventKind: "rest",
+      });
+      return Response.json(message, { status: 201, headers: { "Cache-Control": "no-store" } });
     }
     if (path === "/" && request.method === "GET") return new Response("Chat gateway. Connect /mcp using OAuth; configure an event-triggered task to receive eligible messages.", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
     return native.fetch(request, env);

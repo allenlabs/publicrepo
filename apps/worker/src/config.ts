@@ -42,6 +42,13 @@ export function sourceIdentity(env: Env): string {
   return JSON.stringify([env.MCP_SOURCE_ID, backend, address, backend === "mattermost" ? env.MATTERMOST_TEAM_ID ?? null : null]);
 }
 
+export async function ingressEventId(env: Env, kind: string, conversationId: string, messageId: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([
+    kind, sourceIdentity(env), conversationId, messageId,
+  ])));
+  return kind + "_" + [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export function configuredRooms(env: Env): EmberRoom[] {
   let value: unknown;
   try { value = JSON.parse(env.EMBER_ROOMS_JSON ?? "[]"); } catch { throw new ChatError("backend_error", "Invalid Ember room configuration", 503); }

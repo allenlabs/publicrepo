@@ -188,9 +188,8 @@ describe("callback ownership verification", () => {
 });
 
 describe("delivery retry policy", () => {
-  it.each([undefined, 408, 425, 429, 500, 503, 599])("retries transient failure %s", (status) => {
-    expect(retryDelay(status, 0)).toBe(1000);
-    expect(retryDelay(status, 4)).toBe(16_000);
+  it.each([undefined, 408, 425, 429, 500, 503, 599])("retries transient failure %s across a multi-minute schedule", (status) => {
+    expect([0, 1, 2, 3, 4].map((attempt) => retryDelay(status, attempt))).toEqual([1000, 5_000, 30_000, 120_000, 300_000]);
   });
 
   it.each([200, 204, 302, 400, 401, 403, 404, 410, 413, 422])("drops only the completed/permanently rejected delivery %s", (status) => {
@@ -202,12 +201,12 @@ describe("delivery retry policy", () => {
     expect(retryDelay(undefined, 500)).toBeNull();
   });
 
-  it("honors bounded Retry-After hints without shortening exponential backoff", () => {
+  it("honors bounded Retry-After hints without shortening scheduled backoff", () => {
     const now = Date.parse("2026-12-01T12:00:00Z");
     expect(retryDelay(429, 0, "15", now)).toBe(15_000);
     expect(retryDelay(503, 0, "Tue, 01 Dec 2026 12:00:20 GMT", now)).toBe(20_000);
-    expect(retryDelay(503, 0, "900", now)).toBe(60_000);
-    expect(retryDelay(503, 4, "1", now)).toBe(16_000);
+    expect(retryDelay(503, 0, "900", now)).toBe(300_000);
+    expect(retryDelay(503, 4, "1", now)).toBe(300_000);
     expect(retryDelay(503, 0, "garbage", now)).toBe(1000);
     expect(retryDelay(503, 0, "Tue, 01 Dec 2026 11:00:00 GMT", now)).toBe(1000);
   });

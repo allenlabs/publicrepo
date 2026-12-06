@@ -169,24 +169,49 @@ describe("browser-bound owner consent", () => {
     expect(await response.text()).not.toContain("<form");
     expect([...env.kv.rows.keys()].some(key => key.startsWith("transaction:"))).toBe(false);
   });
-  it("requires the owner key and the same browser before granting only the configured owner", async () => {
-    const { env, handle, cookie } = await prepareConsent();
-    const wrongKey = await handleConsent(consentPost(handle, cookie, "wrong"), env);
+  it("consumes the browser-bound handle before verifying the owner key and grants only the configured owner", async () => {
+    const first = await prepareConsent();
+    const wrongBrowser = await handleConsent(consentPost(first.handle, "", "wrong"), first.env);
+    expect(wrongBrowser.status).toBe(400);
+    const wrongKey = await handleConsent(consentPost(first.handle, first.cookie, "wrong"), first.env);
     expect(wrongKey.status).toBe(401);
     expect(await wrongKey.text()).not.toContain(ownerKey);
-    const wrongBrowser = await handleConsent(consentPost(handle, ""), env);
-    expect(wrongBrowser.status).toBe(400);
-    const approved = await handleConsent(consentPost(handle, cookie), env);
+    expect(wrongKey.headers.get("set-cookie")).toMatch(/^__Host-oauth-consent-.*Max-Age=0/i);
+    // Reusing the failed consent handle with the right key must fail because the handle was consumed.
+    expect((await handleConsent(consentPost(first.handle, first.cookie), first.env)).status).toBe(400);
+
+    const second = await prepareConsent(first.env);
+    const approved = await handleConsent(consentPost(second.handle, second.cookie), second.env);
     expect(approved.status).toBe(302);
     const redirect = new URL(approved.headers.get("Location")!);
     expect(redirect.origin).toBe("https://client.example");
     expect(redirect.searchParams.get("code")).not.toBeNull();
     expect(redirect.searchParams.get("state")).toBe("test-state");
     expect(redirect.href).not.toContain(ownerKey);
-    const grants = await env.OAUTH_PROVIDER!.listUserGrants(owner);
+    const grants = await second.env.OAUTH_PROVIDER!.listUserGrants(owner);
     expect(grants.items).toHaveLength(1);
     expect(grants.items[0]).toMatchObject({ userId: owner, scope: ["chat:access"], resource });
-    expect((await handleConsent(consentPost(handle, cookie), env)).status).toBe(400);
+    expect((await handleConsent(consentPost(second.handle, second.cookie), second.env)).status).toBe(400);
+  });
+  it("blocks owner-key submission with 429 when rate-limited even for the valid key", async () => {
+    const { env, handle, cookie } = await prepareConsent();
+    const limiterCalls: boolean[] = [];
+    const invalidHandle = await handleConsent(consentPost("bogus-handle", "", "wrong"), {
+      ...env,
+      checkAuthLimit: async (valid) => { limiterCalls.push(valid); return { allowed: true }; },
+    });
+    expect(invalidHandle.status).toBe(400);
+    expect(limiterCalls).toHaveLength(0);
+
+    const limited = await handleConsent(consentPost(handle, cookie, ownerKey), {
+      ...env,
+      checkAuthLimit: async (valid) => { limiterCalls.push(valid); return { allowed: false, retryAfter: 42 }; },
+    });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("Retry-After")).toBe("42");
+    expect(limiterCalls).toEqual([true]);
+    expect((await env.OAUTH_PROVIDER!.listUserGrants(owner)).items).toHaveLength(0);
+    expect((await handleConsent(consentPost(handle, cookie, ownerKey), env)).status).toBe(400);
   });
   it("allows denial without a key and consumes the consent without creating a grant", async () => {
     const { env, handle, cookie } = await prepareConsent();

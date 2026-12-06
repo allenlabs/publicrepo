@@ -159,7 +159,7 @@ https://GATEWAY_ORIGIN/mcp
 
 Choose OAuth authentication and create the plugin. Complete authorization on the gateway's own HTTPS page: check the client and return destination, enter OWNER_LOGIN_KEY, and approve chat:access. Keep that owner key out of chat messages and tool arguments. Install the resulting plugin and refresh its metadata after server changes.
 
-The gateway requires authorization code + **S256 PKCE**, binds access to the configured owner and MCP resource, and exposes the **chat:access** scope. That scope permits configured conversation reads, sends and event subscription management together; this version has no separate read-only scope. Access tokens last one hour; the configured refresh lifetime is 30 days. CHAT_API_TOKEN does not authenticate /mcp. These values come from [oauth.ts](../apps/worker/src/oauth.ts); the general flow follows OpenAI's [MCP authentication guide](https://developers.openai.com/plugins/build/auth).
+The gateway requires authorization code + **S256 PKCE**, binds access to the configured owner and MCP resource, and exposes the **chat:access** scope. That scope permits configured conversation reads, sends and event subscription management together; this version has no separate read-only scope. Each owner-key submission consumes the single-use browser-bound consent handle before verifying OWNER_LOGIN_KEY, and repeated failed attempts are rate-limited (10 failures per 10 minutes) in the EventBroker Durable Object; pair with Cloudflare WAF rate limiting if desired. Access tokens last one hour; the configured refresh lifetime is 30 days. CHAT_API_TOKEN does not authenticate /mcp. These values come from [oauth.ts](../apps/worker/src/oauth.ts); the general flow follows OpenAI's [MCP authentication guide](https://developers.openai.com/plugins/build/auth).
 
 The discovered tools should be:
 
@@ -214,7 +214,7 @@ Optional fields are omitted when unavailable. For a top-level message the permal
 
 The broker atomically records source-event deduplication and pending deliveries before the Worker acknowledges Ember with **204**. A JSON 200 response would be interpreted by Ember as a file attachment. The gateway never waits for the dot's response inside the original Ember request.
 
-Treat event callbacks as **at-least-once**: a receiver can observe the same event more than once. The broker keeps the same event ID and body across retries, with fresh signing headers. It retries network failures, 408, 425, 429 and 5xx, up to six sends. Permanent failures, including 410 and 413, stop that event delivery. Exhaustion, expiry or revoked authorization can prevent successful receipt; this is not an unconditional delivery guarantee.
+Treat event callbacks as **at-least-once**: a receiver can observe the same event more than once. The broker keeps the same event ID and body across retries, with fresh signing headers. It retries network failures, 408, 425, 429 and 5xx up to six sends over roughly 7.6 minutes (1s, 5s, 30s, 2m, 5m; Retry-After honored up to 5 minutes). Transient grant-store or backend lookup outages defer delivery without consuming those six send attempts, and each alarm drains a bounded batch within a time budget before rescheduling remaining work. Permanent failures, including 410 and 413, stop that event delivery. Exhaustion, expiry or revoked authorization can prevent successful receipt; this is not an unconditional delivery guarantee.
 
 Subscriptions default to one day and are capped at seven days. Renewal extends the expiry; successful key rotation includes a five-minute overlap. Unsubscribe, expiry, invalid grants and an upstream source identity change stop pending delivery. A request already sent cannot be recalled.
 
@@ -244,7 +244,7 @@ A native successful create returns **201 with an empty body and a Location heade
 
 MCP send_message requires idempotency_key. The broker stores a request fingerprint and receipt: the same completed request returns its saved result, while a reused key with different content is refused. Ember has no upstream idempotency feature. If a send fails after it may have reached Ember, the receipt remains pending/unknown and the same key does not blindly resend. Inspect the conversation before deciding on another write. A new key creates a new intent and can duplicate an earlier successful-but-unconfirmed post.
 
-The direct Ember adapter rejects an idempotencyKey rather than claiming remote support; the broker removes its own dedup key before calling the adapter. Upstream requests have a 15-second deadline, an 8 MiB history-response cap and manual redirect handling that refuses every redirect.
+The direct Ember adapter rejects an idempotencyKey rather than claiming remote support; the broker removes its own dedup key before calling the adapter. When MCP_ENABLED is true, REST `POST /v1/conversations/:id/messages` also routes through the broker so `Idempotency-Key` works on Ember and emitted messages publish matching events atomically. Upstream requests have a 15-second deadline, an 8 MiB history-response cap and manual redirect handling that refuses every redirect.
 
 ## Optional Slack-style incoming webhook
 
@@ -260,7 +260,7 @@ Example payload:
 { "text": "Build failed. Review the CI job." }
 ~~~
 
-This endpoint posts to the fixed configured conversation and returns plain-text **ok**. With MCP enabled, it also records an event for matching subscriptions after the post. If the sender can supply a stable **Idempotency-Key** header, reuse it when retrying the same request. Without that header, each request is a new intended post.
+This endpoint posts to the fixed configured conversation and returns plain-text **ok**. With MCP enabled, the broker checks backlog capacity before posting and atomically commits the write receipt and event for matching subscriptions. If the sender can supply a stable **Idempotency-Key** header, reuse it when retrying the same request. Without that header, each request is a new intended post.
 
 Compatibility is deliberately limited:
 

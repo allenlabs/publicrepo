@@ -3,12 +3,16 @@ import {
   type ConsentDescription, type OAuthHelpers, type OAuthProviderOptions, type OAuthResourceAuth,
 } from "@cloudflare/workers-oauth-provider";
 
+export type AuthRateLimitResult = { allowed: true } | { allowed: false; retryAfter: number };
+export type AuthRateLimiter = (valid: boolean) => Promise<AuthRateLimitResult>;
+
 export interface OAuthEnv {
   PUBLIC_ORIGIN: string;
   OAUTH_OWNER_ID: string;
   OWNER_LOGIN_KEY: string;
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER?: OAuthHelpers;
+  checkAuthLimit?: AuthRateLimiter;
 }
 export interface McpPrincipal { owner: string; grantId: string }
 
@@ -175,11 +179,22 @@ export async function handleConsent(request: Request, env: OAuthEnv): Promise<Re
       denied.headers.set("Referrer-Policy", "no-referrer");
       return new Response(null, { status: 302, headers: denied.headers });
     }
-    const key = form.get("owner_key") ?? "";
-    if (key.length > 256 || !await equalSecret(key, env.OWNER_LOGIN_KEY)) {
-      return text("Invalid owner access key. Restart connection.", 401);
-    }
+    // Verify and consume the browser-bound handle before comparing OWNER_LOGIN_KEY so invalid handles
+    // cannot probe the key and a failed attempt cannot reuse the same consent page.
     const approved = await oauth.approveConsent(request, handle, { scope: [SCOPE] });
+    const key = form.get("owner_key") ?? "";
+    const keyValid = key.length <= 256 && await equalSecret(key, env.OWNER_LOGIN_KEY);
+    if (env.checkAuthLimit) {
+      const limit = await env.checkAuthLimit(keyValid);
+      if (!limit.allowed) {
+        const headers = new Headers(approved.headers);
+        headers.set("Retry-After", String(Math.max(1, Math.ceil(limit.retryAfter))));
+        return text("Too many failed attempts. Wait and restart connection.", 429, headers);
+      }
+    }
+    if (!keyValid) {
+      return text("Invalid owner access key. Restart connection.", 401, approved.headers);
+    }
     const { redirectTo } = await oauth.completeAuthorization({
       request: approved.request, userId: env.OAUTH_OWNER_ID, scope: [SCOPE],
       metadata: {}, props: { userId: env.OAUTH_OWNER_ID },

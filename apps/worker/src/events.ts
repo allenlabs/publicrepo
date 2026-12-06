@@ -1,22 +1,34 @@
 import { DurableObject } from "cloudflare:workers";
-import { ChatError, type PostMessageInput } from "@allenlabs/chat-contracts";
+import { ChatError, type ChatMessage, type PostMessageInput } from "@allenlabs/chat-contracts";
 import {
   CHAT_EVENT_NAME, EVENT_DEFINITION, EventError, MAX_EVENT_BYTES, canonicalJson,
   parseSubscribe, parseUnsubscribe, retryDelay, sendWebhook, subscriptionId,
   validateCallbackUrl, verifyCallback, type ChatEvent, type EventSubscription,
 } from "@allenlabs/mcp-events";
-import { assertConversation, callbackHosts, configuredRooms, oauthEnv, serviceFor, sourceIdentity, type Env } from "./config";
-import { isGrantActive, type McpPrincipal } from "./oauth";
+import { assertConversation, callbackHosts, configuredRooms, ingressEventId, oauthEnv, serviceFor, sourceIdentity, type Env } from "./config";
+import { isGrantActive, type AuthRateLimitResult, type McpPrincipal } from "./oauth";
 
 const DAY = 86400000;
 const RETENTION = 7 * DAY;
 const MAX_SUBSCRIPTIONS = 100;
 const MAX_JOBS = 2000;
 const MAX_RECORDS = 10000;
+const ALARM_BATCH_SIZE = 5;
+const ALARM_BUDGET_MS = 25_000;
+const STORE_RETRY_DELAY_MS = 30_000;
+const AUTH_FAILURE_WINDOW_MS = 10 * 60_000;
+const AUTH_MAX_FAILURES = 10;
 type SubRow = { id: string; owner: string; grant_id: string; expires: number; data: string };
 type Job = { id: string; sub_id: string; body: string; attempts: number; next_attempt: number; lease: string | null };
 type SendRow = { id: string; fingerprint: string; status: string; response: string | null; expires: number };
 type StoredSubscription = EventSubscription & { source: string };
+type SendNamespace = "mcp" | "webhook" | "rest";
+type SendEventKind = "incoming" | "rest";
+interface SendOptions {
+  namespace?: SendNamespace;
+  actorId?: string;
+  emitEventKind?: SendEventKind;
+}
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
 async function hash(value: string): Promise<string> {
@@ -53,6 +65,8 @@ export class EventBroker extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL, response TEXT, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS stats (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS failed (id TEXT PRIMARY KEY, status INTEGER, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS auth_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS auth_failures_ts ON auth_failures(ts);
     `);
   }
 
@@ -70,7 +84,64 @@ export class EventBroker extends DurableObject<Env> {
       this.sql.exec("DELETE FROM subscriptions WHERE expires <= ?", now);
       this.sql.exec("DELETE FROM jobs WHERE sub_id NOT IN (SELECT id FROM subscriptions)");
       for (const table of ["seen", "sends", "revisions", "failed"]) this.sql.exec(`DELETE FROM ${table} WHERE expires <= ?`, now);
+      this.sql.exec("DELETE FROM auth_failures WHERE ts <= ?", now - AUTH_FAILURE_WINDOW_MS);
     });
+  }
+
+  private authLimit(valid: boolean): AuthRateLimitResult {
+    const now = Date.now();
+    const cutoff = now - AUTH_FAILURE_WINDOW_MS;
+    return this.state.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM auth_failures WHERE ts <= ?", cutoff);
+      const row = this.sql.exec<{ n: number; oldest: number | null }>("SELECT COUNT(*) AS n, MIN(ts) AS oldest FROM auth_failures").one();
+      if (row.n >= AUTH_MAX_FAILURES) {
+        const retryAfter = Math.max(1, Math.ceil(((row.oldest ?? now) + AUTH_FAILURE_WINDOW_MS - now) / 1000));
+        return { allowed: false, retryAfter };
+      }
+      if (valid) {
+        this.sql.exec("DELETE FROM auth_failures");
+      } else {
+        this.sql.exec("INSERT INTO auth_failures (ts) VALUES (?)", now);
+      }
+      return { allowed: true };
+    });
+  }
+
+  private matchingSubscriptions(source: string, conversationId: string): StoredSubscription[] {
+    return this.sql.exec<SubRow>("SELECT * FROM subscriptions WHERE expires > ?", Date.now()).toArray()
+      .map(row => JSON.parse(row.data) as StoredSubscription)
+      .filter(sub => sub.source === source && sub.name === CHAT_EVENT_NAME && sub.arguments.conversation_id === conversationId);
+  }
+
+  private enqueueEventSync(event: ChatEvent, source: string, body: string): { duplicate: boolean; deliveries: number } {
+    if (this.sql.exec("SELECT id FROM seen WHERE id = ?", event.eventId).toArray().length) {
+      return { duplicate: true, deliveries: 0 };
+    }
+    const matching = this.matchingSubscriptions(source, event.data.conversation_id as string);
+    if (this.count("seen") >= MAX_RECORDS || this.count("jobs") + matching.length > MAX_JOBS) {
+      throw new ChatError("backend_error", "Event backlog is full", 503);
+    }
+    this.sql.exec("INSERT INTO seen VALUES (?, ?)", event.eventId, Date.now() + RETENTION);
+    for (const sub of matching) this.sql.exec("INSERT INTO jobs VALUES (?, ?, ?, 0, ?, NULL)", `${event.eventId}:${sub.id}`, sub.id, body, Date.now());
+    this.increment("accepted");
+    return { duplicate: false, deliveries: matching.length };
+  }
+
+  private async buildMessageEvent(kind: SendEventKind, message: ChatMessage): Promise<ChatEvent> {
+    return {
+      eventId: await ingressEventId(this.env, kind, message.conversationId, message.id),
+      name: CHAT_EVENT_NAME,
+      timestamp: message.createdAt,
+      cursor: null,
+      data: {
+        provider: this.env.CHAT_BACKEND ?? "d1",
+        conversation_id: message.conversationId,
+        message_id: message.id,
+        author_id: message.authorId,
+        text: message.text,
+        ...(message.threadId ? { thread_id: message.threadId } : {}),
+      },
+    };
   }
 
   private async schedule(immediate = false): Promise<void> {
@@ -164,61 +235,100 @@ export class EventBroker extends DurableObject<Env> {
     if (new TextEncoder().encode(body).length > MAX_EVENT_BYTES) throw new ChatError("invalid_arguments", "Event too large", 413);
     // Set a wakeup BEFORE committing, closing the commit-to-alarm crash window.
     await this.schedule(true);
-    let duplicate = false;
-    let deliveries = 0;
-    this.state.storage.transactionSync(() => {
-      if (this.sql.exec("SELECT id FROM seen WHERE id = ?", event.eventId).toArray().length) { duplicate = true; return; }
-      const matching = this.sql.exec<SubRow>("SELECT * FROM subscriptions WHERE expires > ?", Date.now()).toArray()
-        .map(row => JSON.parse(row.data) as StoredSubscription)
-        .filter(sub => sub.source === source && sub.name === event.name && sub.arguments.conversation_id === event.data.conversation_id);
-      if (this.count("seen") >= MAX_RECORDS || this.count("jobs") + matching.length > MAX_JOBS) {
-        throw new ChatError("backend_error", "Event backlog is full", 503);
-      }
-      this.sql.exec("INSERT INTO seen VALUES (?, ?)", event.eventId, Date.now() + RETENTION);
-      for (const sub of matching) this.sql.exec("INSERT INTO jobs VALUES (?, ?, ?, 0, ?, NULL)", `${event.eventId}:${sub.id}`, sub.id, body, Date.now());
-      this.increment("accepted");
-      deliveries = matching.length;
-    });
+    const { duplicate, deliveries } = this.state.storage.transactionSync(() => this.enqueueEventSync(event, source, body));
     return { accepted: true, duplicate, deliveries };
   }
 
-  private async send(input: PostMessageInput, principal: McpPrincipal, serviceCall: boolean): Promise<unknown> {
+  private async send(input: PostMessageInput, principal: McpPrincipal, serviceCall: boolean, options: SendOptions = {}): Promise<unknown> {
+    const namespace: SendNamespace = options.namespace ?? (serviceCall ? "webhook" : "mcp");
     if (serviceCall) {
-      if (principal.owner !== this.env.OAUTH_OWNER_ID || principal.grantId !== "service-webhook") throw new ChatError("unauthorized", "Invalid service identity", 403);
-    } else if (!await this.active(principal)) throw new ChatError("unauthorized", "Access revoked", 403);
+      const expectedGrant = namespace === "rest" ? "service-rest" : "service-webhook";
+      if (principal.owner !== this.env.OAUTH_OWNER_ID || principal.grantId !== expectedGrant || (namespace !== "webhook" && namespace !== "rest")) {
+        throw new ChatError("unauthorized", "Invalid service identity", 403);
+      }
+    } else if (namespace !== "mcp" || !await this.active(principal)) {
+      throw new ChatError("unauthorized", "Access revoked", 403);
+    }
     if (!input || typeof input.idempotencyKey !== "string" || !input.idempotencyKey.trim() || input.idempotencyKey.length > 128 ||
         typeof input.text !== "string" || !input.text.trim() || input.text.length > 10000 ||
         (input.threadId !== undefined && (typeof input.threadId !== "string" || !input.threadId || input.threadId.length > 128))) {
       throw new ChatError("invalid_arguments", "Invalid message or idempotency key");
     }
     await assertConversation(this.env, principal.owner, input.conversationId);
-    const id = await hash(canonicalJson([sourceIdentity(this.env), principal.owner, serviceCall ? "webhook" : "mcp", input.idempotencyKey]));
+    const source = sourceIdentity(this.env);
+    const id = await hash(canonicalJson([source, principal.owner, namespace, input.idempotencyKey]));
     const fingerprint = await hash(canonicalJson({ conversationId: input.conversationId, text: input.text, threadId: input.threadId ?? null }));
+    const emitEventKind = serviceCall ? options.emitEventKind : undefined;
     await this.schedule();
-    const cached = this.state.storage.transactionSync(() => {
+    const cached = this.state.storage.transactionSync<ChatMessage | undefined>(() => {
       const old = this.sql.exec<SendRow>("SELECT * FROM sends WHERE id = ?", id).toArray()[0];
       if (old) {
         if (old.fingerprint !== fingerprint) throw new ChatError("invalid_arguments", "Idempotency key already used for another message");
-        if (old.status === "complete" && old.response) return JSON.parse(old.response);
+        if (old.status === "complete" && old.response) return JSON.parse(old.response) as ChatMessage;
         throw new ChatError("backend_error", "Message result is pending or unknown; inspect the conversation before any new write", 409);
       }
       if (this.count("sends") >= MAX_RECORDS) throw new ChatError("backend_error", "Write receipt capacity reached", 503);
+      // Fail fast before posting upstream when event enqueue capacity is already exhausted.
+      if (emitEventKind) {
+        const matching = this.matchingSubscriptions(source, input.conversationId);
+        if (this.count("seen") >= MAX_RECORDS || this.count("jobs") + matching.length > MAX_JOBS) {
+          throw new ChatError("backend_error", "Event backlog is full", 503);
+        }
+      }
       this.sql.exec("INSERT INTO sends VALUES (?, ?, 'pending', NULL, ?)", id, fingerprint, Date.now() + RETENTION);
       return undefined;
     });
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      if (emitEventKind) {
+        const event = await this.buildMessageEvent(emitEventKind, cached);
+        const body = JSON.stringify(event);
+        if (new TextEncoder().encode(body).length > MAX_EVENT_BYTES) throw new ChatError("invalid_arguments", "Event too large", 413);
+        await this.schedule(true);
+        this.state.storage.transactionSync(() => this.enqueueEventSync(event, source, body));
+      }
+      return cached;
+    }
+    let message: ChatMessage;
     try {
       const service = serviceFor(this.env);
       const upstream: PostMessageInput = { ...input, idempotencyKey: await upstreamWriteId(id) };
       // The broker owns deduplication; the Ember bot API has no idempotency field.
       if ((this.env.CHAT_BACKEND ?? "d1") === "ember") delete upstream.idempotencyKey;
-      const message = await service.send({ id: principal.owner }, upstream);
-      this.sql.exec("UPDATE sends SET status = 'complete', response = ? WHERE id = ?", JSON.stringify(message), id);
-      return message;
+      const author = serviceCall && options.actorId ? options.actorId : principal.owner;
+      message = await service.send({ id: author }, upstream);
     } catch {
       this.sql.exec("UPDATE sends SET status = 'unknown' WHERE id = ?", id);
       throw new ChatError("backend_error", "Upstream write result is unknown; inspect the conversation before retrying", 502);
     }
+    if (!emitEventKind) {
+      this.sql.exec("UPDATE sends SET status = 'complete', response = ? WHERE id = ?", JSON.stringify(message), id);
+      return message;
+    }
+    const event = await this.buildMessageEvent(emitEventKind, message);
+    const body = JSON.stringify(event);
+    if (new TextEncoder().encode(body).length > MAX_EVENT_BYTES) {
+      this.sql.exec("UPDATE sends SET status = 'complete', response = ? WHERE id = ?", JSON.stringify(message), id);
+      throw new ChatError("invalid_arguments", "Event too large", 413);
+    }
+    // Set a wakeup BEFORE committing the outbox rows, closing the commit-to-alarm crash window.
+    await this.schedule(true);
+    let backlogFull = false;
+    this.state.storage.transactionSync(() => {
+      // Persist the completion receipt even if concurrent traffic filled the event backlog mid-flight.
+      this.sql.exec("UPDATE sends SET status = 'complete', response = ? WHERE id = ?", JSON.stringify(message), id);
+      if (!this.sql.exec("SELECT id FROM seen WHERE id = ?", event.eventId).toArray().length) {
+        const matching = this.matchingSubscriptions(source, message.conversationId);
+        if (this.count("seen") >= MAX_RECORDS || this.count("jobs") + matching.length > MAX_JOBS) {
+          backlogFull = true;
+          return;
+        }
+        this.sql.exec("INSERT INTO seen VALUES (?, ?)", event.eventId, Date.now() + RETENTION);
+        for (const sub of matching) this.sql.exec("INSERT INTO jobs VALUES (?, ?, ?, 0, ?, NULL)", `${event.eventId}:${sub.id}`, sub.id, body, Date.now());
+        this.increment("accepted");
+      }
+    });
+    if (backlogFull) throw new ChatError("backend_error", "Event backlog is full", 503);
+    return message;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -228,10 +338,23 @@ export class EventBroker extends DurableObject<Env> {
       const path = new URL(request.url).pathname;
       if (path === "/status") return json({ subscriptions: this.count("subscriptions"), pending_deliveries: this.count("jobs"), failed_deliveries: this.count("failed"), write_receipts: this.count("sends"),
         counters: Object.fromEntries(this.sql.exec<{ name: string; value: number }>("SELECT * FROM stats").toArray().map(r => [r.name, r.value])) });
-      const value = await request.json() as { method: string; params: unknown; principal: McpPrincipal; input: PostMessageInput; serviceCall?: boolean };
+      const value = await request.json() as {
+        method: string; params: unknown; principal: McpPrincipal; input: PostMessageInput;
+        serviceCall?: boolean; namespace?: SendNamespace; actorId?: string; emitEventKind?: SendEventKind; valid?: boolean;
+      };
+      if (path === "/auth-limit") {
+        if (typeof value.valid !== "boolean") throw new ChatError("invalid_arguments", "Boolean valid flag required");
+        return json({ result: this.authLimit(value.valid) });
+      }
       if (path === "/ingest") return json(await this.ingest(value as unknown as ChatEvent), 202);
       if (path === "/rpc") return json({ result: await this.eventRpc(value.method, value.params, value.principal) });
-      if (path === "/send") return json({ result: await this.send(value.input, value.principal, value.serviceCall === true) });
+      if (path === "/send") {
+        return json({
+          result: await this.send(value.input, value.principal, value.serviceCall === true, {
+            namespace: value.namespace, actorId: value.actorId, emitEventKind: value.emitEventKind,
+          }),
+        });
+      }
       return new Response(null, { status: 404 });
     } catch (error) {
       if (error instanceof EventError) return json({ error: { code: error.code, message: error.message, data: error.data } });
@@ -242,9 +365,14 @@ export class EventBroker extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     this.cleanup();
+    const startedAt = Date.now();
     try {
-      const jobs = this.sql.exec<Job>("SELECT * FROM jobs WHERE next_attempt <= ? ORDER BY next_attempt, id LIMIT 20", Date.now()).toArray();
+      const jobs = this.sql.exec<Job>(
+        "SELECT * FROM jobs WHERE next_attempt <= ? ORDER BY next_attempt, id LIMIT ?",
+        Date.now(), ALARM_BATCH_SIZE,
+      ).toArray();
       for (const job of jobs) {
+        if (Date.now() - startedAt >= ALARM_BUDGET_MS) break;
         // A crash after the final claim must not buy another network attempt.
         if (job.attempts >= 6) {
           this.state.storage.transactionSync(() => {
@@ -256,7 +384,10 @@ export class EventBroker extends DurableObject<Env> {
           continue;
         }
         const lease = crypto.randomUUID();
-        const claimed = this.sql.exec("UPDATE jobs SET lease = ?, attempts = attempts + 1, next_attempt = ? WHERE id = ? AND next_attempt <= ?", lease, Date.now() + 30000, job.id, Date.now()).rowsWritten;
+        const claimed = this.sql.exec(
+          "UPDATE jobs SET lease = ?, next_attempt = ? WHERE id = ? AND next_attempt <= ?",
+          lease, Date.now() + 30000, job.id, Date.now(),
+        ).rowsWritten;
         if (!claimed) continue;
         await this.schedule();
         let sub = this.sub(job.sub_id);
@@ -264,49 +395,79 @@ export class EventBroker extends DurableObject<Env> {
         if (sub.expiresAt <= Date.now()) { this.removeSubscription(sub.id); continue; }
         let status: number | undefined;
         let retryAfter: string | null = null;
+        let deferred = false;
         try {
           if (sub.source !== sourceIdentity(this.env)) { this.removeSubscription(sub.id); continue; }
-          if (!await this.active({ owner: sub.owner, grantId: sub.grantId })) {
-            // A reconnect may renew the same tuple under a different grant while KV is awaited.
-            const current = this.sub(job.sub_id);
-            if (current?.grantId === sub.grantId) this.removeSubscription(sub.id);
-            continue;
-          }
           try {
-            await assertConversation(this.env, sub.owner, sub.arguments.conversation_id);
-          } catch (error) {
-            if (error instanceof ChatError && ["permission_denied", "not_found"].includes(error.code)) {
+            if (!await this.active({ owner: sub.owner, grantId: sub.grantId })) {
+              // A reconnect may renew the same tuple under a different grant while KV is awaited.
               const current = this.sub(job.sub_id);
-              if (current?.grantId === sub.grantId && current.source === sub.source) this.removeSubscription(sub.id);
+              if (current?.grantId === sub.grantId) this.removeSubscription(sub.id);
               continue;
             }
-            throw error; // A transient backend lookup failure must not revoke access.
+          } catch {
+            // Transient grant-store outages defer delivery without consuming a webhook send attempt.
+            deferred = true;
           }
-          // Unsubscribe/renewal can interleave while grant validation awaits KV.
-          const latest = this.sub(job.sub_id);
-          if (!latest || latest.expiresAt <= Date.now() || latest.grantId !== sub.grantId || latest.source !== sourceIdentity(this.env) ||
-              !this.sql.exec("SELECT id FROM jobs WHERE id = ? AND lease = ?", job.id, lease).toArray().length) continue;
-          sub = latest;
-          validateCallbackUrl(sub.delivery.url, callbackHosts(this.env));
-          const event = JSON.parse(job.body) as ChatEvent;
-          const guardedFetch: typeof fetch = (input, init) => {
-            // WebCrypto signing yields. Recheck immediately before starting the actual POST.
-            const current = this.sub(job.sub_id);
-            if (!current || current.expiresAt <= Date.now() || current.grantId !== sub!.grantId || current.delivery.secret !== sub!.delivery.secret ||
-                current.source !== sourceIdentity(this.env) ||
-                (this.env.CHAT_BACKEND === "ember" && !configuredRooms(this.env).some(room => room.id === current.arguments.conversation_id)) ||
-                !this.sql.exec("SELECT id FROM jobs WHERE id = ? AND lease = ?", job.id, lease).toArray().length) {
-              throw new Error("Delivery no longer authorized");
+          if (!deferred) {
+            try {
+              await assertConversation(this.env, sub.owner, sub.arguments.conversation_id);
+            } catch (error) {
+              if (error instanceof ChatError && ["permission_denied", "not_found"].includes(error.code)) {
+                const current = this.sub(job.sub_id);
+                if (current?.grantId === sub.grantId && current.source === sub.source) this.removeSubscription(sub.id);
+                continue;
+              }
+              // Transient backend lookup failures defer delivery without revoking access or burning send attempts.
+              deferred = true;
             }
-            return fetch(input, init);
-          };
-          const result = await sendWebhook(sub.delivery.url, sub.delivery.secret, event.eventId, job.body, sub.id, guardedFetch,
-            sub.rotationUntil && sub.rotationUntil > Date.now() ? sub.previousSecret : undefined);
-          status = result.status; retryAfter = result.headers.get("retry-after");
-          await result.body?.cancel();
+          }
+          if (!deferred) {
+            let hosts: string[];
+            try { hosts = callbackHosts(this.env); } catch { deferred = true; hosts = []; }
+            if (!deferred) {
+              // Unsubscribe/renewal can interleave while grant validation awaits KV.
+              const latest = this.sub(job.sub_id);
+              if (!latest || latest.expiresAt <= Date.now() || latest.grantId !== sub.grantId || latest.source !== sourceIdentity(this.env) ||
+                  !this.sql.exec("SELECT id FROM jobs WHERE id = ? AND lease = ?", job.id, lease).toArray().length) continue;
+              sub = latest;
+              validateCallbackUrl(sub.delivery.url, hosts);
+              const event = JSON.parse(job.body) as ChatEvent;
+              // Record the send attempt before the network POST so a crash after claim cannot buy a seventh send.
+              const attemptRecorded = this.sql.exec(
+                "UPDATE jobs SET attempts = attempts + 1, next_attempt = ? WHERE id = ? AND lease = ? AND attempts < 6",
+                Date.now() + 30000, job.id, lease,
+              ).rowsWritten;
+              if (!attemptRecorded) continue;
+              const guardedFetch: typeof fetch = (input, init) => {
+                // WebCrypto signing yields. Recheck immediately before starting the actual POST.
+                const current = this.sub(job.sub_id);
+                if (!current || current.expiresAt <= Date.now() || current.grantId !== sub!.grantId || current.delivery.secret !== sub!.delivery.secret ||
+                    current.source !== sourceIdentity(this.env) ||
+                    (this.env.CHAT_BACKEND === "ember" && !configuredRooms(this.env).some(room => room.id === current.arguments.conversation_id)) ||
+                    !this.sql.exec("SELECT id FROM jobs WHERE id = ? AND lease = ?", job.id, lease).toArray().length) {
+                  throw new Error("Delivery no longer authorized");
+                }
+                return fetch(input, init);
+              };
+              const result = await sendWebhook(sub.delivery.url, sub.delivery.secret, event.eventId, job.body, sub.id, guardedFetch,
+                sub.rotationUntil && sub.rotationUntil > Date.now() ? sub.previousSecret : undefined);
+              status = result.status; retryAfter = result.headers.get("retry-after");
+              await result.body?.cancel();
+            }
+          }
+          if (deferred) {
+            this.state.storage.transactionSync(() => {
+              if (!this.sql.exec("SELECT id FROM jobs WHERE id = ? AND lease = ?", job.id, lease).toArray().length) return;
+              this.sql.exec("UPDATE jobs SET next_attempt = ?, lease = NULL WHERE id = ? AND lease = ?", Date.now() + STORE_RETRY_DELAY_MS, job.id, lease);
+              this.increment("retries");
+            });
+            continue;
+          }
         } catch (error) {
           if (error instanceof EventError && typeof error.data?.status === "number") status = error.data.status;
-          // Transient network/grant-store failures retain the durable job.
+          else if (error instanceof EventError) status = 400;
+          // Transient network failures retain the durable job via retryDelay.
         }
         const delay = status !== undefined && status >= 200 && status < 300 ? null : retryDelay(status, job.attempts, retryAfter);
         this.state.storage.transactionSync(() => {
