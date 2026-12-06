@@ -1,11 +1,43 @@
 # Local development ONLY. Never use this token in a public deployment.
 CHAT_API_TOKEN=replace-me-for-local-development
+MCP_ENABLED=false
+
 # For CHAT_BACKEND=slack:
-# SLACK_BOT_TOKEN=xoxb-...
+# SLACK_BOT_TOKEN=xoxb-EXAMPLE_PRIVATE_BOT_TOKEN
+
 # For CHAT_BACKEND=mattermost:
 # MATTERMOST_URL=https://mattermost.example.com
-# MATTERMOST_TOKEN=...
-# MATTERMOST_TEAM_ID=...
+# MATTERMOST_TOKEN=EXAMPLE_PRIVATE_SERVICE_TOKEN
+# MATTERMOST_TEAM_ID=EXAMPLE_TEAM_ID
+
 # For CHAT_BACKEND=ember:
-# EMBER_URL=https://your-ember.example.com
-# EMBER_ROOMS_JSON=[{"id":"room-id","name":"general","key":"secret-bot-key"}]
+# EMBER_URL=https://ember.example.com
+# EMBER_ROOMS_JSON=[{"id":"EXAMPLE_ROOM_ID","name":"general","kind":"channel","key":"EXAMPLE_BOT_ID-PRIVATE_BOT_TOKEN"}]
+
+# Agent gateway: follow docs/ember-dots.md before setting MCP_ENABLED=true.
+# Requires OAUTH_KV and EVENTS bindings. The values below are placeholders only.
+# Keep PUBLIC_ORIGIN unset for ordinary HTTP localhost development.
+# PUBLIC_ORIGIN=https://gateway.example.com
+# OAUTH_OWNER_ID=example-owner
+# OWNER_LOGIN_KEY=REPLACE_WITH_A_RANDOM_OWNER_KEY_AT_LEAST_32_CHARACTERS
+
+# Stable, non-secret installation identity; change when replacing/repointing the upstream.
+# MCP_SOURCE_ID=example-ember-installation-v1
+# EVENTS_OBJECT_NAME=example-chat-gateway-v1
+
+# Ember event ingress: allow only intended rooms and source authors.
+# Author IDs are comma-separated; a missing or empty list fails closed.
+# EMBER_BOT_ID=EXAMPLE_BOT_ID
+# EMBER_ALLOWED_AUTHOR_IDS=EXAMPLE_AUTHOR_ID
+# EMBER_WEBHOOK_TOKEN=REPLACE_WITH_A_RANDOM_EMBER_HOOK_TOKEN_AT_LEAST_32_CHARACTERS
+
+# Exact callback hostname matches; no wildcards or implicit subdomains.
+# The defaults below are public service hostnames, not deployment identifiers.
+# MCP_CALLBACK_HOSTS=chatgpt.com,openai.com
+
+# Optional Slack-style incoming webhook: fixed destination, limited text payloads.
+# SLACK_WEBHOOK_CONVERSATION=EXAMPLE_ROOM_ID
+# SLACK_WEBHOOK_TOKEN=REPLACE_WITH_A_RANDOM_SLACK_HOOK_TOKEN_AT_LEAST_32_CHARACTERS
+
+# Generate independent high-entropy owner, REST and webhook secrets for deployments.
+# Never commit the filled .dev.vars file or log secret-bearing webhook URLs.

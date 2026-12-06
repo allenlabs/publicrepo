@@ -59,7 +59,7 @@ export class SlackBackend implements ChatBackend {
 
   constructor(private readonly options: SlackOptions) {
     if (!options.token) throw new ChatError("backend_error", "Slack token is missing", 503);
-    this.fetcher = options.fetcher ?? fetch;
+    this.fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
     this.apiUrl = (options.apiUrl ?? "https://slack.com/api/").replace(/\/?$/, "/");
     const base = new URL(this.apiUrl);
     if (base.protocol !== "https:" && !(base.protocol === "http:" && (base.hostname === "localhost" || base.hostname === "127.0.0.1"))) {

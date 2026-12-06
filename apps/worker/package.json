@@ -10,12 +10,16 @@
     "db:remote": "wrangler d1 migrations apply DB --remote"
   },
   "dependencies": {
+    "@allenlabs/api-mcp": "workspace:*",
+    "@allenlabs/api-webhooks": "workspace:*",
+    "@allenlabs/mcp-events": "workspace:*",
+    "@allenlabs/adapter-d1": "workspace:*",
+    "@allenlabs/adapter-ember": "workspace:*",
+    "@allenlabs/adapter-mattermost": "workspace:*",
+    "@allenlabs/adapter-slack": "workspace:*",
+    "@allenlabs/api-slack": "workspace:*",
     "@allenlabs/chat-contracts": "workspace:*",
     "@allenlabs/chat-core": "workspace:*",
-    "@allenlabs/adapter-d1": "workspace:*",
-    "@allenlabs/api-slack": "workspace:*",
-    "@allenlabs/adapter-slack": "workspace:*",
-    "@allenlabs/adapter-mattermost": "workspace:*",
-    "@allenlabs/adapter-ember": "workspace:*"
+    "@cloudflare/workers-oauth-provider": "1.2.1"
   }
 }
